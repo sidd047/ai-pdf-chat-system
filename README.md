@@ -1,5 +1,7 @@
 # 📄 AI PDF Chat System
 
+🔗 **Live Demo:** [Click here to open AI PDF Chat System](https://sidd-ai-pdf-chat.streamlit.app/)
+
 An interactive **AI PDF Chat System** built with **Python**, **Streamlit**, **Google Gemini API**, and **SQLite**. Upload any text-based PDF, ask questions in natural language, and automatically store uploaded document metadata and Q&A search history in a local SQLite database.
 
 ---
