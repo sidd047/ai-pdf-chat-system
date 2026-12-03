@@ -23,14 +23,6 @@ st.markdown(
     }
     .metric-label { font-size: 0.78rem; color: #64748b; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
     .metric-value { font-size: 1.5rem; color: #1e293b; font-weight: 700; margin-top: 0.2rem; }
-    .history-card {
-        background: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-radius: 12px;
-        padding: 1rem 1.15rem;
-        margin-bottom: 0.75rem;
-    }
-    .history-meta { font-size: 0.78rem; color: #6366f1; font-weight: 600; margin-bottom: 0.35rem; }
     .stTabs [data-baseweb="tab-list"] { gap: 8px; }
     .stTabs [data-baseweb="tab"] {
         border-radius: 10px;
@@ -63,7 +55,7 @@ with st.sidebar:
         st.info("No PDFs uploaded yet.")
 
 
-def chunk_pages(reader: PdfReader, chunk_size: int = 900, overlap: int = 150):
+def chunk_pages(reader: PdfReader, doc_name: str, chunk_size: int = 900, overlap: int = 150):
     chunks = []
     for page_idx, page in enumerate(reader.pages, start=1):
         text = (page.extract_text() or "").strip()
@@ -74,7 +66,7 @@ def chunk_pages(reader: PdfReader, chunk_size: int = 900, overlap: int = 150):
             end = start + chunk_size
             piece = text[start:end].strip()
             if len(piece) > 20:
-                chunks.append({"page": page_idx, "text": piece})
+                chunks.append({"doc": doc_name, "page": page_idx, "text": piece})
             if end >= len(text):
                 break
             start += chunk_size - overlap
@@ -84,23 +76,25 @@ def chunk_pages(reader: PdfReader, chunk_size: int = 900, overlap: int = 150):
 def retrieve_top_chunks(question: str, chunks, top_k: int = 6):
     # 1. Include any explicitly requested page numbers (e.g. "page 16", "page number 16")
     selected = []
-    seen_texts = set()
+    seen_keys = set()
     page_matches = re.findall(r"page\s*(?:no\.?|number)?\s*(\d+)", question.lower())
     if page_matches:
         target_pages = {int(p) for p in page_matches}
         for c in chunks:
-            if c["page"] in target_pages and c["text"] not in seen_texts:
+            key = (c["doc"], c["page"], c["text"])
+            if c["page"] in target_pages and key not in seen_keys:
                 selected.append(c)
-                seen_texts.add(c["text"])
+                seen_keys.add(key)
 
-    # 2. Also search by keywords across the rest of the PDF so multi-part questions get full context
+    # 2. Also search by keywords across all uploaded PDFs
     stop_words = {"the", "is", "are", "was", "were", "what", "how", "why", "when", "where", "who", "in", "of", "to", "a", "an", "for", "and", "or", "on", "with", "this", "that", "explain", "also", "page", "number", "no"}
     q_words = [w for w in re.findall(r"\w+", question.lower()) if len(w) > 1 and not w.isdigit() and w not in stop_words]
     scored = []
     for c in chunks:
-        if c["text"] in seen_texts:
+        key = (c["doc"], c["page"], c["text"])
+        if key in seen_keys:
             continue
-        lower = c["text"].lower()
+        lower = (c["doc"] + " " + c["text"]).lower()
         score = sum(2 for w in q_words if w in lower)
         scored.append((score, c))
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -110,7 +104,7 @@ def retrieve_top_chunks(question: str, chunks, top_k: int = 6):
             break
         if score > 0 or not selected:
             selected.append(c)
-            seen_texts.add(c["text"])
+            seen_keys.add((c["doc"], c["page"], c["text"]))
 
     return selected[:top_k] if selected else chunks[:top_k]
 
@@ -133,33 +127,38 @@ st.write("")
 tab_chat, tab_history = st.tabs(["💬 PDF Chat", "🕒 Search History"])
 
 with tab_chat:
-    uploaded_file = st.file_uploader("Upload your PDF file", type=["pdf"])
+    uploaded_files = st.file_uploader("Upload one or more PDF files", type=["pdf"], accept_multiple_files=True)
 
-    if uploaded_file is not None:
-        if st.session_state.get("last_uploaded_name") != uploaded_file.name:
-            reader = PdfReader(uploaded_file)
-            chunks = chunk_pages(reader)
-            st.session_state["chunks"] = chunks
-            st.session_state["doc_name"] = uploaded_file.name
-            st.session_state["last_uploaded_name"] = uploaded_file.name
+    if uploaded_files:
+        file_signature = tuple(sorted(f.name for f in uploaded_files))
+        if st.session_state.get("last_uploaded_sig") != file_signature:
+            all_chunks = []
+            for f in uploaded_files:
+                reader = PdfReader(f)
+                file_chunks = chunk_pages(reader, f.name)
+                all_chunks.extend(file_chunks)
+                save_document(f.name, len(reader.pages), len(file_chunks))
+
+            st.session_state["chunks"] = all_chunks
+            st.session_state["doc_names"] = ", ".join(f.name for f in uploaded_files)
+            st.session_state["last_uploaded_sig"] = file_signature
             st.session_state["chat_messages"] = []
-            save_document(uploaded_file.name, len(reader.pages), len(chunks))
             st.rerun()
 
         chunks = st.session_state.get("chunks", [])
+        doc_names = st.session_state.get("doc_names", "")
         if not chunks:
-            st.warning("No readable text was found in this PDF (it may be a scanned image PDF).")
+            st.warning("No readable text was found in the uploaded PDF(s) (they may be scanned image PDFs).")
         else:
-            st.success(f"Ready: **{uploaded_file.name}** ({len(chunks)} searchable chunks)")
+            st.success(f"Ready: **{len(uploaded_files)} PDF(s)** ({doc_names}) • {len(chunks)} searchable chunks")
 
-            # Render conversation history in chat bubbles
             for msg in st.session_state["chat_messages"]:
                 with st.chat_message(msg["role"]):
                     st.write(msg["content"])
-                    if msg.get("pages"):
-                        st.caption(f"Matched Pages: {msg['pages']}")
+                    if msg.get("sources"):
+                        st.caption(f"Sources: {msg['sources']}")
 
-            question = st.chat_input("Ask anything about your PDF...")
+            question = st.chat_input("Ask anything across your uploaded PDFs...")
             if question and question.strip():
                 if not api_key.strip():
                     st.error("Please enter your Gemini API Key in the left sidebar.")
@@ -169,16 +168,20 @@ with tab_chat:
                         st.write(question.strip())
 
                     with st.chat_message("assistant"):
-                        with st.spinner("Reading PDF and generating answer..."):
+                        with st.spinner("Reading PDFs and generating answer..."):
                             top_chunks = retrieve_top_chunks(question, chunks, top_k=6)
-                            pages_str = ", ".join(sorted({str(c["page"]) for c in top_chunks}, key=int))
-                            context = "\n\n".join(f"[Page {c['page']}]: {c['text']}" for c in top_chunks)
+                            sources_str = ", ".join(
+                                sorted({f"{c['doc']} (p.{c['page']})" for c in top_chunks})
+                            )
+                            context = "\n\n".join(
+                                f"[File: {c['doc']} | Page {c['page']}]: {c['text']}" for c in top_chunks
+                            )
 
                             prompt = (
                                 "You are a friendly, thorough AI tutor. Give a detailed, well-structured answer in English "
                                 "using clear headings, bullet points, and examples. Base your explanation on the PDF context below "
-                                "(citing page numbers where relevant). If a small part of a multi-part question is missing from the "
-                                "retrieved pages, briefly explain that concept clearly as well while noting what came directly from the PDF.\n\n"
+                                "(citing file names and page numbers where relevant). If a small part of a multi-part question is missing "
+                                "from the retrieved pages, briefly explain that concept clearly as well while noting what came directly from the PDFs.\n\n"
                                 f"PDF Context:\n{context}\n\nQuestion: {question}"
                             )
                             try:
@@ -188,11 +191,11 @@ with tab_chat:
                                     contents=prompt,
                                 )
                                 answer = (response.text or "").strip()
-                                save_search(uploaded_file.name, question.strip(), answer, pages_str)
+                                save_search(doc_names, question.strip(), answer, sources_str)
                                 st.write(answer)
-                                st.caption(f"Matched Pages: {pages_str} • Saved to search history")
+                                st.caption(f"Sources: {sources_str} • Saved to search history")
                                 st.session_state["chat_messages"].append(
-                                    {"role": "assistant", "content": answer, "pages": pages_str}
+                                    {"role": "assistant", "content": answer, "sources": sources_str}
                                 )
                             except Exception as exc:
                                 st.error(f"API Error: {exc}")
@@ -228,4 +231,4 @@ with tab_history:
             with st.expander(f"❓ {row['question']}  —  📄 {row['document_name']} ({row['created_at']})"):
                 st.write(row["answer"])
                 if row["matched_pages"]:
-                    st.caption(f"Matched PDF Pages: {row['matched_pages']}")
+                    st.caption(f"Sources: {row['matched_pages']}")
