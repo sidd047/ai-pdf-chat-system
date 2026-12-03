@@ -81,25 +81,38 @@ def chunk_pages(reader: PdfReader, chunk_size: int = 900, overlap: int = 150):
     return chunks
 
 
-def retrieve_top_chunks(question: str, chunks, top_k: int = 3):
-    # If the user asks about a specific page number (e.g. "page 16", "page no 16"), return that page's chunks directly
+def retrieve_top_chunks(question: str, chunks, top_k: int = 6):
+    # 1. Include any explicitly requested page numbers (e.g. "page 16", "page number 16")
+    selected = []
+    seen_texts = set()
     page_matches = re.findall(r"page\s*(?:no\.?|number)?\s*(\d+)", question.lower())
     if page_matches:
         target_pages = {int(p) for p in page_matches}
-        page_chunks = [c for c in chunks if c["page"] in target_pages]
-        if page_chunks:
-            return page_chunks[:top_k]
+        for c in chunks:
+            if c["page"] in target_pages and c["text"] not in seen_texts:
+                selected.append(c)
+                seen_texts.add(c["text"])
 
-    stop_words = {"the", "is", "are", "was", "were", "what", "how", "why", "when", "where", "who", "in", "of", "to", "a", "an", "for", "and", "or", "on", "with", "this", "that"}
-    q_words = [w for w in question.lower().split() if len(w) > 1 and w not in stop_words]
+    # 2. Also search by keywords across the rest of the PDF so multi-part questions get full context
+    stop_words = {"the", "is", "are", "was", "were", "what", "how", "why", "when", "where", "who", "in", "of", "to", "a", "an", "for", "and", "or", "on", "with", "this", "that", "explain", "also", "page", "number", "no"}
+    q_words = [w for w in re.findall(r"\w+", question.lower()) if len(w) > 1 and not w.isdigit() and w not in stop_words]
     scored = []
     for c in chunks:
+        if c["text"] in seen_texts:
+            continue
         lower = c["text"].lower()
         score = sum(2 for w in q_words if w in lower)
         scored.append((score, c))
     scored.sort(key=lambda x: x[0], reverse=True)
-    best = [c for score, c in scored if score > 0][:top_k]
-    return best if best else chunks[:top_k]
+
+    for score, c in scored:
+        if len(selected) >= top_k:
+            break
+        if score > 0 or not selected:
+            selected.append(c)
+            seen_texts.add(c["text"])
+
+    return selected[:top_k] if selected else chunks[:top_k]
 
 
 if "chat_messages" not in st.session_state:
@@ -157,14 +170,15 @@ with tab_chat:
 
                     with st.chat_message("assistant"):
                         with st.spinner("Reading PDF and generating answer..."):
-                            top_chunks = retrieve_top_chunks(question, chunks, top_k=3)
-                            pages_str = ", ".join(sorted({str(c["page"]) for c in top_chunks}))
+                            top_chunks = retrieve_top_chunks(question, chunks, top_k=6)
+                            pages_str = ", ".join(sorted({str(c["page"]) for c in top_chunks}, key=int))
                             context = "\n\n".join(f"[Page {c['page']}]: {c['text']}" for c in top_chunks)
 
                             prompt = (
-                                "You are a helpful AI assistant. Answer the user's question clearly and accurately "
-                                "in English based only on the PDF context below. If the answer is not in the context, "
-                                "say so clearly.\n\n"
+                                "You are a friendly, thorough AI tutor. Give a detailed, well-structured answer in English "
+                                "using clear headings, bullet points, and examples. Base your explanation on the PDF context below "
+                                "(citing page numbers where relevant). If a small part of a multi-part question is missing from the "
+                                "retrieved pages, briefly explain that concept clearly as well while noting what came directly from the PDF.\n\n"
                                 f"PDF Context:\n{context}\n\nQuestion: {question}"
                             )
                             try:
