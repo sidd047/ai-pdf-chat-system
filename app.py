@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 import streamlit as st
 from pypdf import PdfReader
 from google import genai
@@ -81,6 +82,14 @@ def chunk_pages(reader: PdfReader, chunk_size: int = 900, overlap: int = 150):
 
 
 def retrieve_top_chunks(question: str, chunks, top_k: int = 3):
+    # If the user asks about a specific page number (e.g. "page 16", "page no 16"), return that page's chunks directly
+    page_matches = re.findall(r"page\s*(?:no\.?|number)?\s*(\d+)", question.lower())
+    if page_matches:
+        target_pages = {int(p) for p in page_matches}
+        page_chunks = [c for c in chunks if c["page"] in target_pages]
+        if page_chunks:
+            return page_chunks[:top_k]
+
     stop_words = {"the", "is", "are", "was", "were", "what", "how", "why", "when", "where", "who", "in", "of", "to", "a", "an", "for", "and", "or", "on", "with", "this", "that"}
     q_words = [w for w in question.lower().split() if len(w) > 1 and w not in stop_words]
     scored = []
