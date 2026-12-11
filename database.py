@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import datetime
 from typing import List, Dict, Optional
@@ -21,10 +22,15 @@ def init_db(db_path: str = DB_PATH) -> None:
                 filename TEXT NOT NULL,
                 total_pages INTEGER NOT NULL,
                 total_chunks INTEGER NOT NULL,
-                uploaded_at TEXT NOT NULL
+                uploaded_at TEXT NOT NULL,
+                chunks_json TEXT
             )
             """
         )
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()]
+        if "chunks_json" not in cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN chunks_json TEXT")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS search_history (
@@ -40,15 +46,52 @@ def init_db(db_path: str = DB_PATH) -> None:
         conn.commit()
 
 
-def save_document(filename: str, total_pages: int, total_chunks: int, db_path: str = DB_PATH) -> int:
+def save_document(
+    filename: str,
+    total_pages: int,
+    total_chunks: int,
+    chunks: Optional[List[Dict]] = None,
+    db_path: str = DB_PATH,
+) -> int:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    chunks_str = json.dumps(chunks) if chunks is not None else None
     with get_connection(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id FROM documents WHERE filename = ? ORDER BY id DESC LIMIT 1",
+            (filename,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE documents
+                SET total_pages = ?, total_chunks = ?, uploaded_at = ?, chunks_json = ?
+                WHERE id = ?
+                """,
+                (total_pages, total_chunks, now, chunks_str, existing["id"]),
+            )
+            conn.commit()
+            return existing["id"]
+
         cur = conn.execute(
-            "INSERT INTO documents (filename, total_pages, total_chunks, uploaded_at) VALUES (?, ?, ?, ?)",
-            (filename, total_pages, total_chunks, now),
+            """
+            INSERT INTO documents (filename, total_pages, total_chunks, uploaded_at, chunks_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (filename, total_pages, total_chunks, now, chunks_str),
         )
         conn.commit()
         return cur.lastrowid
+
+
+def get_document_chunks(doc_id: int, db_path: str = DB_PATH) -> List[Dict]:
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT chunks_json FROM documents WHERE id = ?",
+            (doc_id,),
+        ).fetchone()
+        if row and row["chunks_json"]:
+            return json.loads(row["chunks_json"])
+        return []
 
 
 def save_search(
@@ -91,10 +134,23 @@ def get_history(search_query: Optional[str] = None, limit: int = 50, db_path: st
         return [dict(row) for row in rows]
 
 
+def get_history_for_document(filename: str, limit: int = 30, db_path: str = DB_PATH) -> List[Dict]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM search_history
+            WHERE document_name LIKE ?
+            ORDER BY id ASC LIMIT ?
+            """,
+            (f"%{filename}%", limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def get_documents(limit: int = 20, db_path: str = DB_PATH) -> List[Dict]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT * FROM documents ORDER BY id DESC LIMIT ?",
+            "SELECT id, filename, total_pages, total_chunks, uploaded_at, (chunks_json IS NOT NULL) AS has_chunks FROM documents ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         return [dict(row) for row in rows]
