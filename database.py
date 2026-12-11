@@ -23,13 +23,16 @@ def init_db(db_path: str = DB_PATH) -> None:
                 total_pages INTEGER NOT NULL,
                 total_chunks INTEGER NOT NULL,
                 uploaded_at TEXT NOT NULL,
-                chunks_json TEXT
+                chunks_json TEXT,
+                pdf_bytes BLOB
             )
             """
         )
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()]
         if "chunks_json" not in cols:
             conn.execute("ALTER TABLE documents ADD COLUMN chunks_json TEXT")
+        if "pdf_bytes" not in cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN pdf_bytes BLOB")
 
         conn.execute(
             """
@@ -51,6 +54,7 @@ def save_document(
     total_pages: int,
     total_chunks: int,
     chunks: Optional[List[Dict]] = None,
+    pdf_bytes: Optional[bytes] = None,
     db_path: str = DB_PATH,
 ) -> int:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -64,20 +68,20 @@ def save_document(
             conn.execute(
                 """
                 UPDATE documents
-                SET total_pages = ?, total_chunks = ?, uploaded_at = ?, chunks_json = ?
+                SET total_pages = ?, total_chunks = ?, uploaded_at = ?, chunks_json = ?, pdf_bytes = ?
                 WHERE id = ?
                 """,
-                (total_pages, total_chunks, now, chunks_str, existing["id"]),
+                (total_pages, total_chunks, now, chunks_str, pdf_bytes, existing["id"]),
             )
             conn.commit()
             return existing["id"]
 
         cur = conn.execute(
             """
-            INSERT INTO documents (filename, total_pages, total_chunks, uploaded_at, chunks_json)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO documents (filename, total_pages, total_chunks, uploaded_at, chunks_json, pdf_bytes)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (filename, total_pages, total_chunks, now, chunks_str),
+            (filename, total_pages, total_chunks, now, chunks_str, pdf_bytes),
         )
         conn.commit()
         return cur.lastrowid
@@ -92,6 +96,45 @@ def get_document_chunks(doc_id: int, db_path: str = DB_PATH) -> List[Dict]:
         if row and row["chunks_json"]:
             return json.loads(row["chunks_json"])
         return []
+
+
+def get_document_bytes(doc_id: int, db_path: str = DB_PATH) -> Optional[bytes]:
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT pdf_bytes FROM documents WHERE id = ?",
+            (doc_id,),
+        ).fetchone()
+        if row and row["pdf_bytes"]:
+            return bytes(row["pdf_bytes"])
+        return None
+
+
+def get_chunks_by_filenames(filenames_csv: str, db_path: str = DB_PATH) -> List[Dict]:
+    names = [n.strip() for n in filenames_csv.split(",") if n.strip()]
+    all_chunks: List[Dict] = []
+    with get_connection(db_path) as conn:
+        for name in names:
+            row = conn.execute(
+                "SELECT chunks_json FROM documents WHERE filename = ? ORDER BY id DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+            if row and row["chunks_json"]:
+                all_chunks.extend(json.loads(row["chunks_json"]))
+    return all_chunks
+
+
+def get_pdfs_by_filenames(filenames_csv: str, db_path: str = DB_PATH) -> Dict[str, bytes]:
+    names = [n.strip() for n in filenames_csv.split(",") if n.strip()]
+    result: Dict[str, bytes] = {}
+    with get_connection(db_path) as conn:
+        for name in names:
+            row = conn.execute(
+                "SELECT pdf_bytes FROM documents WHERE filename = ? ORDER BY id DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+            if row and row["pdf_bytes"]:
+                result[name] = bytes(row["pdf_bytes"])
+    return result
 
 
 def save_search(
@@ -160,17 +203,3 @@ def clear_history(db_path: str = DB_PATH) -> None:
     with get_connection(db_path) as conn:
         conn.execute("DELETE FROM search_history")
         conn.commit()
-
-
-def get_chunks_by_filenames(filenames_csv: str, db_path: str = DB_PATH) -> List[Dict]:
-    names = [n.strip() for n in filenames_csv.split(",") if n.strip()]
-    all_chunks: List[Dict] = []
-    with get_connection(db_path) as conn:
-        for name in names:
-            row = conn.execute(
-                "SELECT chunks_json FROM documents WHERE filename = ? ORDER BY id DESC LIMIT 1",
-                (name,),
-            ).fetchone()
-            if row and row["chunks_json"]:
-                all_chunks.extend(json.loads(row["chunks_json"]))
-    return all_chunks
