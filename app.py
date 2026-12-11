@@ -1,3 +1,4 @@
+import base64
 import csv
 import io
 import os
@@ -10,7 +11,9 @@ from database import (
     init_db,
     save_document,
     get_document_chunks,
+    get_document_bytes,
     get_chunks_by_filenames,
+    get_pdfs_by_filenames,
     save_search,
     get_history,
     get_history_for_document,
@@ -46,6 +49,8 @@ if "active_tab" not in st.session_state:
     st.session_state["active_tab"] = "💬 PDF Chat"
 if "chat_messages" not in st.session_state:
     st.session_state["chat_messages"] = []
+if "pdf_files" not in st.session_state:
+    st.session_state["pdf_files"] = {}
 
 
 def get_saved_api_key() -> str:
@@ -66,8 +71,15 @@ def save_local_api_key(key: str) -> None:
         f.write(f'GEMINI_API_KEY = "{key.strip()}"\n')
 
 
-def load_saved_pdf_into_chat(doc_names_str: str, loaded_chunks: list, file_count: int = 1, sig: str = "") -> None:
+def load_saved_pdf_into_chat(
+    doc_names_str: str,
+    loaded_chunks: list,
+    pdf_files_map: dict,
+    file_count: int = 1,
+    sig: str = "",
+) -> None:
     st.session_state["chunks"] = loaded_chunks
+    st.session_state["pdf_files"] = pdf_files_map
     st.session_state["doc_names"] = doc_names_str
     st.session_state["active_file_count"] = file_count
     st.session_state["last_uploaded_sig"] = sig
@@ -80,6 +92,24 @@ def load_saved_pdf_into_chat(doc_names_str: str, loaded_chunks: list, file_count
         )
     st.session_state["chat_messages"] = restored_msgs
     st.session_state["active_tab"] = "💬 PDF Chat"
+
+
+def render_original_pdf(filename: str, raw_bytes: bytes) -> None:
+    st.download_button(
+        f"⬇️ Download {filename}",
+        data=raw_bytes,
+        file_name=filename,
+        mime="application/pdf",
+        key=f"dl_{filename}",
+    )
+    if hasattr(st, "pdf"):
+        st.pdf(raw_bytes)
+    else:
+        b64 = base64.b64encode(raw_bytes).decode("utf-8")
+        st.markdown(
+            f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="620" style="border:1px solid #e2e8f0; border-radius:10px;"></iframe>',
+            unsafe_allow_html=True,
+        )
 
 
 # Sidebar: Setup & Clickable Recent PDFs
@@ -114,11 +144,13 @@ with st.sidebar:
             label = f"📄 {d['filename']} ({d['total_pages']}p)"
             if st.button(label, key=f"open_doc_{d['id']}", use_container_width=True):
                 loaded_chunks = get_document_chunks(d["id"])
+                loaded_bytes = get_document_bytes(d["id"])
                 if loaded_chunks:
-                    load_saved_pdf_into_chat(d["filename"], loaded_chunks, 1, f"loaded_{d['id']}")
+                    files_map = {d["filename"]: loaded_bytes} if loaded_bytes else {}
+                    load_saved_pdf_into_chat(d["filename"], loaded_chunks, files_map, 1, f"loaded_{d['id']}")
                     st.rerun()
                 else:
-                    st.warning("This older PDF was saved before full-text storage was enabled. Please re-upload it once.")
+                    st.warning("This older PDF was saved before full storage was enabled. Please re-upload it once.")
     else:
         st.info("No PDFs uploaded yet.")
 
@@ -203,13 +235,17 @@ if selected_tab == "💬 PDF Chat":
         file_signature = tuple(sorted(f.name for f in uploaded_files))
         if st.session_state.get("last_uploaded_sig") != file_signature:
             all_chunks = []
+            pdf_files_map = {}
             for f in uploaded_files:
-                reader = PdfReader(f)
+                raw_bytes = f.getvalue()
+                pdf_files_map[f.name] = raw_bytes
+                reader = PdfReader(io.BytesIO(raw_bytes))
                 file_chunks = chunk_pages(reader, f.name)
                 all_chunks.extend(file_chunks)
-                save_document(f.name, len(reader.pages), len(file_chunks), chunks=file_chunks)
+                save_document(f.name, len(reader.pages), len(file_chunks), chunks=file_chunks, pdf_bytes=raw_bytes)
 
             st.session_state["chunks"] = all_chunks
+            st.session_state["pdf_files"] = pdf_files_map
             st.session_state["doc_names"] = ", ".join(f.name for f in uploaded_files)
             st.session_state["active_file_count"] = len(uploaded_files)
             st.session_state["last_uploaded_sig"] = file_signature
@@ -217,19 +253,22 @@ if selected_tab == "💬 PDF Chat":
             st.rerun()
 
     chunks = st.session_state.get("chunks", [])
+    pdf_files_map = st.session_state.get("pdf_files", {})
     doc_names = st.session_state.get("doc_names", "")
     file_count = st.session_state.get("active_file_count", 1)
 
     if chunks:
         st.success(f"Ready: **{file_count} PDF(s)** ({doc_names}) • {len(chunks)} searchable chunks")
 
-        with st.expander("📖 View Loaded PDF Text (Page by Page)"):
-            pages_map = {}
-            for c in chunks:
-                pages_map.setdefault((c["doc"], c["page"]), []).append(c["text"])
-            for (dname, pnum), parts in list(pages_map.items())[:25]:
-                st.markdown(f"**{dname} — Page {pnum}**")
-                st.write(" ".join(parts))
+        with st.expander("📖 View Original PDF"):
+            if pdf_files_map:
+                if len(pdf_files_map) > 1:
+                    chosen_pdf = st.selectbox("Select PDF to view:", list(pdf_files_map.keys()))
+                else:
+                    chosen_pdf = next(iter(pdf_files_map.keys()))
+                render_original_pdf(chosen_pdf, pdf_files_map[chosen_pdf])
+            else:
+                st.info("Original PDF file was not stored for this older upload. Re-upload it once to view it here as-is.")
 
         for msg in st.session_state["chat_messages"]:
             with st.chat_message(msg["role"]):
@@ -332,8 +371,9 @@ else:
                 if st.button("📂 Open PDF & Continue Chat", key=f"hist_open_{row['id']}"):
                     loaded = get_chunks_by_filenames(row["document_name"])
                     if loaded:
+                        files_map = get_pdfs_by_filenames(row["document_name"])
                         count = len([n for n in row["document_name"].split(",") if n.strip()])
-                        load_saved_pdf_into_chat(row["document_name"], loaded, count, f"hist_{row['id']}")
+                        load_saved_pdf_into_chat(row["document_name"], loaded, files_map, count, f"hist_{row['id']}")
                         st.rerun()
                     else:
                         st.warning("Saved text for this older PDF is not available. Please re-upload it once.")
