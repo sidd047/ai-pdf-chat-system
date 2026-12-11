@@ -160,3 +160,6 @@ def clear_history(db_path: str = DB_PATH) -> None:
     with get_connection(db_path) as conn:
         conn.execute("DELETE FROM search_history")
         conn.commit()
+
+
+
