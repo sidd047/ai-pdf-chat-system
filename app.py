@@ -2,6 +2,7 @@ import csv
 import io
 import os
 import re
+import time
 import streamlit as st
 from pypdf import PdfReader
 from google import genai
@@ -247,10 +248,24 @@ with tab_chat:
                         )
                         try:
                             client = genai.Client(api_key=api_key.strip())
-                            response = client.models.generate_content(
-                                model=model_name,
-                                contents=prompt,
-                            )
+                            fallback_order = [model_name] + [
+                                m for m in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]
+                                if m != model_name
+                            ]
+                            response = None
+                            last_err = None
+                            for m in fallback_order:
+                                try:
+                                    response = client.models.generate_content(model=m, contents=prompt)
+                                    break
+                                except Exception as err:
+                                    last_err = err
+                                    if "503" in str(err) or "429" in str(err) or "UNAVAILABLE" in str(err):
+                                        time.sleep(1)
+                                        continue
+                                    raise err
+                            if response is None:
+                                raise last_err
                             answer = (response.text or "").strip()
                             save_search(doc_names, question.strip(), answer, sources_str)
                             st.write(answer)
