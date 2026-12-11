@@ -10,6 +10,7 @@ from database import (
     init_db,
     save_document,
     get_document_chunks,
+    get_chunks_by_filenames,
     save_search,
     get_history,
     get_history_for_document,
@@ -34,18 +35,17 @@ st.markdown(
     }
     .metric-label { font-size: 0.78rem; color: #64748b; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
     .metric-value { font-size: 1.5rem; color: #1e293b; font-weight: 700; margin-top: 0.2rem; }
-    .stTabs [data-baseweb="tab-list"] { gap: 8px; }
-    .stTabs [data-baseweb="tab"] {
-        border-radius: 10px;
-        padding: 8px 18px;
-        font-weight: 600;
-    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 st.title("📄 AI PDF Chat System")
+
+if "active_tab" not in st.session_state:
+    st.session_state["active_tab"] = "💬 PDF Chat"
+if "chat_messages" not in st.session_state:
+    st.session_state["chat_messages"] = []
 
 
 def get_saved_api_key() -> str:
@@ -64,6 +64,22 @@ def save_local_api_key(key: str) -> None:
     os.makedirs(".streamlit", exist_ok=True)
     with open(os.path.join(".streamlit", "secrets.toml"), "w", encoding="utf-8") as f:
         f.write(f'GEMINI_API_KEY = "{key.strip()}"\n')
+
+
+def load_saved_pdf_into_chat(doc_names_str: str, loaded_chunks: list, file_count: int = 1, sig: str = "") -> None:
+    st.session_state["chunks"] = loaded_chunks
+    st.session_state["doc_names"] = doc_names_str
+    st.session_state["active_file_count"] = file_count
+    st.session_state["last_uploaded_sig"] = sig
+    past_qa = get_history_for_document(doc_names_str.split(",")[0].strip(), limit=30)
+    restored_msgs = []
+    for qa in past_qa:
+        restored_msgs.append({"role": "user", "content": qa["question"]})
+        restored_msgs.append(
+            {"role": "assistant", "content": qa["answer"], "sources": qa.get("matched_pages", "")}
+        )
+    st.session_state["chat_messages"] = restored_msgs
+    st.session_state["active_tab"] = "💬 PDF Chat"
 
 
 # Sidebar: Setup & Clickable Recent PDFs
@@ -99,18 +115,7 @@ with st.sidebar:
             if st.button(label, key=f"open_doc_{d['id']}", use_container_width=True):
                 loaded_chunks = get_document_chunks(d["id"])
                 if loaded_chunks:
-                    st.session_state["chunks"] = loaded_chunks
-                    st.session_state["doc_names"] = d["filename"]
-                    st.session_state["active_file_count"] = 1
-                    st.session_state["last_uploaded_sig"] = f"loaded_{d['id']}"
-                    past_qa = get_history_for_document(d["filename"], limit=30)
-                    restored_msgs = []
-                    for qa in past_qa:
-                        restored_msgs.append({"role": "user", "content": qa["question"]})
-                        restored_msgs.append(
-                            {"role": "assistant", "content": qa["answer"], "sources": qa.get("matched_pages", "")}
-                        )
-                    st.session_state["chat_messages"] = restored_msgs
+                    load_saved_pdf_into_chat(d["filename"], loaded_chunks, 1, f"loaded_{d['id']}")
                     st.rerun()
                 else:
                     st.warning("This older PDF was saved before full-text storage was enabled. Please re-upload it once.")
@@ -170,9 +175,6 @@ def retrieve_top_chunks(question: str, chunks, top_k: int = 6):
     return selected[:top_k] if selected else chunks[:top_k]
 
 
-if "chat_messages" not in st.session_state:
-    st.session_state["chat_messages"] = []
-
 # Top Stats Row
 all_history = get_history(limit=500)
 col_m1, col_m2, col_m3 = st.columns(3)
@@ -185,9 +187,16 @@ with col_m3:
     st.markdown(f'<div class="metric-card"><div class="metric-label">Active PDF Chunks</div><div class="metric-value">{active_chunks}</div></div>', unsafe_allow_html=True)
 
 st.write("")
-tab_chat, tab_history = st.tabs(["💬 PDF Chat", "🕒 Search History"])
+selected_tab = st.radio(
+    "Navigation",
+    ["💬 PDF Chat", "🕒 Search History"],
+    horizontal=True,
+    label_visibility="collapsed",
+    key="active_tab",
+)
+st.divider()
 
-with tab_chat:
+if selected_tab == "💬 PDF Chat":
     uploaded_files = st.file_uploader("Upload one or more PDF files", type=["pdf"], accept_multiple_files=True)
 
     if uploaded_files:
@@ -213,6 +222,14 @@ with tab_chat:
 
     if chunks:
         st.success(f"Ready: **{file_count} PDF(s)** ({doc_names}) • {len(chunks)} searchable chunks")
+
+        with st.expander("📖 View Loaded PDF Text (Page by Page)"):
+            pages_map = {}
+            for c in chunks:
+                pages_map.setdefault((c["doc"], c["page"]), []).append(c["text"])
+            for (dname, pnum), parts in list(pages_map.items())[:25]:
+                st.markdown(f"**{dname} — Page {pnum}**")
+                st.write(" ".join(parts))
 
         for msg in st.session_state["chat_messages"]:
             with st.chat_message(msg["role"]):
@@ -278,9 +295,9 @@ with tab_chat:
     elif uploaded_files:
         st.warning("No readable text was found in the uploaded PDF(s) (they may be scanned image PDFs).")
     else:
-        st.info("Upload a PDF above, or click any saved PDF in the left sidebar to continue chatting.")
+        st.info("Upload a PDF above, or click any saved PDF in the left sidebar to open and chat with it.")
 
-with tab_history:
+else:
     st.subheader("🔍 Saved Search History")
     col1, col2, col3 = st.columns([3, 1, 1])
     with col1:
@@ -312,3 +329,11 @@ with tab_history:
                 st.write(row["answer"])
                 if row["matched_pages"]:
                     st.caption(f"Sources: {row['matched_pages']}")
+                if st.button("📂 Open PDF & Continue Chat", key=f"hist_open_{row['id']}"):
+                    loaded = get_chunks_by_filenames(row["document_name"])
+                    if loaded:
+                        count = len([n for n in row["document_name"].split(",") if n.strip()])
+                        load_saved_pdf_into_chat(row["document_name"], loaded, count, f"hist_{row['id']}")
+                        st.rerun()
+                    else:
+                        st.warning("Saved text for this older PDF is not available. Please re-upload it once.")
