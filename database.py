@@ -160,3 +160,17 @@ def clear_history(db_path: str = DB_PATH) -> None:
     with get_connection(db_path) as conn:
         conn.execute("DELETE FROM search_history")
         conn.commit()
+
+
+def get_chunks_by_filenames(filenames_csv: str, db_path: str = DB_PATH) -> List[Dict]:
+    names = [n.strip() for n in filenames_csv.split(",") if n.strip()]
+    all_chunks: List[Dict] = []
+    with get_connection(db_path) as conn:
+        for name in names:
+            row = conn.execute(
+                "SELECT chunks_json FROM documents WHERE filename = ? ORDER BY id DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+            if row and row["chunks_json"]:
+                all_chunks.extend(json.loads(row["chunks_json"]))
+    return all_chunks
