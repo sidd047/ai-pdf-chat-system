@@ -1,10 +1,20 @@
 import csv
 import io
+import os
 import re
 import streamlit as st
 from pypdf import PdfReader
 from google import genai
-from database import init_db, save_document, save_search, get_history, get_documents, clear_history
+from database import (
+    init_db,
+    save_document,
+    get_document_chunks,
+    save_search,
+    get_history,
+    get_history_for_document,
+    get_documents,
+    clear_history,
+)
 
 # Page setup
 st.set_page_config(page_title="AI PDF Chat System", page_icon="📄", layout="wide")
@@ -36,21 +46,73 @@ st.markdown(
 
 st.title("📄 AI PDF Chat System")
 
-# Sidebar: Setup & Recent PDFs
+
+def get_saved_api_key() -> str:
+    try:
+        if "GEMINI_API_KEY" in st.secrets and st.secrets["GEMINI_API_KEY"]:
+            return str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        pass
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    return ""
+
+
+def save_local_api_key(key: str) -> None:
+    os.makedirs(".streamlit", exist_ok=True)
+    with open(os.path.join(".streamlit", "secrets.toml"), "w", encoding="utf-8") as f:
+        f.write(f'GEMINI_API_KEY = "{key.strip()}"\n')
+
+
+# Sidebar: Setup & Clickable Recent PDFs
 with st.sidebar:
     st.header("⚙️ Setup")
-    api_key = st.text_input("Google Gemini API Key", type="password", help="Get a free API key from aistudio.google.com")
+    stored_key = get_saved_api_key()
+
+    if stored_key:
+        st.success("✅ API Key loaded automatically")
+        api_key = stored_key
+        with st.expander("Change API Key"):
+            custom_key = st.text_input("Use a different Gemini API Key", type="password")
+            if custom_key.strip():
+                api_key = custom_key.strip()
+    else:
+        api_key = st.text_input("Google Gemini API Key", type="password", help="Get a free API key from aistudio.google.com")
+        if api_key.strip() and st.button("💾 Save Key for Next Time"):
+            save_local_api_key(api_key.strip())
+            st.success("Saved! You won't need to enter it again locally.")
+            st.rerun()
+
     model_name = st.selectbox(
         "Gemini Model",
         ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
         index=0,
     )
     st.divider()
-    st.subheader("📚 Uploaded PDFs")
-    docs = get_documents(limit=10)
+    st.subheader("📚 Saved PDFs (Click to Open)")
+    docs = get_documents(limit=15)
     if docs:
         for d in docs:
-            st.markdown(f"- **{d['filename']}** ({d['total_pages']} pages)  \n  `{d['uploaded_at']}`")
+            label = f"📄 {d['filename']} ({d['total_pages']}p)"
+            if st.button(label, key=f"open_doc_{d['id']}", use_container_width=True):
+                loaded_chunks = get_document_chunks(d["id"])
+                if loaded_chunks:
+                    st.session_state["chunks"] = loaded_chunks
+                    st.session_state["doc_names"] = d["filename"]
+                    st.session_state["active_file_count"] = 1
+                    st.session_state["last_uploaded_sig"] = f"loaded_{d['id']}"
+                    past_qa = get_history_for_document(d["filename"], limit=30)
+                    restored_msgs = []
+                    for qa in past_qa:
+                        restored_msgs.append({"role": "user", "content": qa["question"]})
+                        restored_msgs.append(
+                            {"role": "assistant", "content": qa["answer"], "sources": qa.get("matched_pages", "")}
+                        )
+                    st.session_state["chat_messages"] = restored_msgs
+                    st.rerun()
+                else:
+                    st.warning("This older PDF was saved before full-text storage was enabled. Please re-upload it once.")
     else:
         st.info("No PDFs uploaded yet.")
 
@@ -74,7 +136,6 @@ def chunk_pages(reader: PdfReader, doc_name: str, chunk_size: int = 900, overlap
 
 
 def retrieve_top_chunks(question: str, chunks, top_k: int = 6):
-    # 1. Include any explicitly requested page numbers (e.g. "page 16", "page number 16")
     selected = []
     seen_keys = set()
     page_matches = re.findall(r"page\s*(?:no\.?|number)?\s*(\d+)", question.lower())
@@ -86,7 +147,6 @@ def retrieve_top_chunks(question: str, chunks, top_k: int = 6):
                 selected.append(c)
                 seen_keys.add(key)
 
-    # 2. Also search by keywords across all uploaded PDFs
     stop_words = {"the", "is", "are", "was", "were", "what", "how", "why", "when", "where", "who", "in", "of", "to", "a", "an", "for", "and", "or", "on", "with", "this", "that", "explain", "also", "page", "number", "no"}
     q_words = [w for w in re.findall(r"\w+", question.lower()) if len(w) > 1 and not w.isdigit() and w not in stop_words]
     scored = []
@@ -137,68 +197,73 @@ with tab_chat:
                 reader = PdfReader(f)
                 file_chunks = chunk_pages(reader, f.name)
                 all_chunks.extend(file_chunks)
-                save_document(f.name, len(reader.pages), len(file_chunks))
+                save_document(f.name, len(reader.pages), len(file_chunks), chunks=file_chunks)
 
             st.session_state["chunks"] = all_chunks
             st.session_state["doc_names"] = ", ".join(f.name for f in uploaded_files)
+            st.session_state["active_file_count"] = len(uploaded_files)
             st.session_state["last_uploaded_sig"] = file_signature
             st.session_state["chat_messages"] = []
             st.rerun()
 
-        chunks = st.session_state.get("chunks", [])
-        doc_names = st.session_state.get("doc_names", "")
-        if not chunks:
-            st.warning("No readable text was found in the uploaded PDF(s) (they may be scanned image PDFs).")
-        else:
-            st.success(f"Ready: **{len(uploaded_files)} PDF(s)** ({doc_names}) • {len(chunks)} searchable chunks")
+    chunks = st.session_state.get("chunks", [])
+    doc_names = st.session_state.get("doc_names", "")
+    file_count = st.session_state.get("active_file_count", 1)
 
-            for msg in st.session_state["chat_messages"]:
-                with st.chat_message(msg["role"]):
-                    st.write(msg["content"])
-                    if msg.get("sources"):
-                        st.caption(f"Sources: {msg['sources']}")
+    if chunks:
+        st.success(f"Ready: **{file_count} PDF(s)** ({doc_names}) • {len(chunks)} searchable chunks")
 
-            question = st.chat_input("Ask anything across your uploaded PDFs...")
-            if question and question.strip():
-                if not api_key.strip():
-                    st.error("Please enter your Gemini API Key in the left sidebar.")
-                else:
-                    st.session_state["chat_messages"].append({"role": "user", "content": question.strip()})
-                    with st.chat_message("user"):
-                        st.write(question.strip())
+        for msg in st.session_state["chat_messages"]:
+            with st.chat_message(msg["role"]):
+                st.write(msg["content"])
+                if msg.get("sources"):
+                    st.caption(f"Sources: {msg['sources']}")
 
-                    with st.chat_message("assistant"):
-                        with st.spinner("Reading PDFs and generating answer..."):
-                            top_chunks = retrieve_top_chunks(question, chunks, top_k=6)
-                            sources_str = ", ".join(
-                                sorted({f"{c['doc']} (p.{c['page']})" for c in top_chunks})
+        question = st.chat_input("Ask anything across your active PDFs...")
+        if question and question.strip():
+            if not api_key.strip():
+                st.error("Please enter your Gemini API Key in the left sidebar.")
+            else:
+                st.session_state["chat_messages"].append({"role": "user", "content": question.strip()})
+                with st.chat_message("user"):
+                    st.write(question.strip())
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Reading PDFs and generating answer..."):
+                        top_chunks = retrieve_top_chunks(question, chunks, top_k=6)
+                        sources_str = ", ".join(
+                            sorted({f"{c['doc']} (p.{c['page']})" for c in top_chunks})
+                        )
+                        context = "\n\n".join(
+                            f"[File: {c['doc']} | Page {c['page']}]: {c['text']}" for c in top_chunks
+                        )
+
+                        prompt = (
+                            "You are a friendly, thorough AI tutor. Give a detailed, well-structured answer in English "
+                            "using clear headings, bullet points, and examples. Base your explanation on the PDF context below "
+                            "(citing file names and page numbers where relevant). If a small part of a multi-part question is missing "
+                            "from the retrieved pages, briefly explain that concept clearly as well while noting what came directly from the PDFs.\n\n"
+                            f"PDF Context:\n{context}\n\nQuestion: {question}"
+                        )
+                        try:
+                            client = genai.Client(api_key=api_key.strip())
+                            response = client.models.generate_content(
+                                model=model_name,
+                                contents=prompt,
                             )
-                            context = "\n\n".join(
-                                f"[File: {c['doc']} | Page {c['page']}]: {c['text']}" for c in top_chunks
+                            answer = (response.text or "").strip()
+                            save_search(doc_names, question.strip(), answer, sources_str)
+                            st.write(answer)
+                            st.caption(f"Sources: {sources_str} • Saved to search history")
+                            st.session_state["chat_messages"].append(
+                                {"role": "assistant", "content": answer, "sources": sources_str}
                             )
-
-                            prompt = (
-                                "You are a friendly, thorough AI tutor. Give a detailed, well-structured answer in English "
-                                "using clear headings, bullet points, and examples. Base your explanation on the PDF context below "
-                                "(citing file names and page numbers where relevant). If a small part of a multi-part question is missing "
-                                "from the retrieved pages, briefly explain that concept clearly as well while noting what came directly from the PDFs.\n\n"
-                                f"PDF Context:\n{context}\n\nQuestion: {question}"
-                            )
-                            try:
-                                client = genai.Client(api_key=api_key.strip())
-                                response = client.models.generate_content(
-                                    model=model_name,
-                                    contents=prompt,
-                                )
-                                answer = (response.text or "").strip()
-                                save_search(doc_names, question.strip(), answer, sources_str)
-                                st.write(answer)
-                                st.caption(f"Sources: {sources_str} • Saved to search history")
-                                st.session_state["chat_messages"].append(
-                                    {"role": "assistant", "content": answer, "sources": sources_str}
-                                )
-                            except Exception as exc:
-                                st.error(f"API Error: {exc}")
+                        except Exception as exc:
+                            st.error(f"API Error: {exc}")
+    elif uploaded_files:
+        st.warning("No readable text was found in the uploaded PDF(s) (they may be scanned image PDFs).")
+    else:
+        st.info("Upload a PDF above, or click any saved PDF in the left sidebar to continue chatting.")
 
 with tab_history:
     st.subheader("🔍 Saved Search History")
