@@ -93,7 +93,6 @@ def load_saved_pdf_into_chat(
     st.session_state["chat_messages"] = restored_msgs
     st.session_state["active_tab"] = "💬 PDF Chat"
 
-
 def render_original_pdf(filename: str, raw_bytes: bytes) -> None:
     st.download_button(
         f"⬇️ Download {filename}",
@@ -102,14 +101,15 @@ def render_original_pdf(filename: str, raw_bytes: bytes) -> None:
         mime="application/pdf",
         key=f"dl_{filename}",
     )
-    if hasattr(st, "pdf"):
+    try:
         st.pdf(raw_bytes)
-    else:
+    except Exception:
         b64 = base64.b64encode(raw_bytes).decode("utf-8")
         st.markdown(
-            f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="620" style="border:1px solid #e2e8f0; border-radius:10px;"></iframe>',
+            f'<embed src="data:application/pdf;base64,{b64}" type="application/pdf" width="100%" height="620px" style="border:1px solid #e2e8f0; border-radius:10px;" />',
             unsafe_allow_html=True,
         )
+
 
 
 # Sidebar: Setup & Clickable Recent PDFs
